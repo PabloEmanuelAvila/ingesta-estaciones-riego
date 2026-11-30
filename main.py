@@ -9,12 +9,12 @@ from sqlalchemy import create_engine, text
 def limpiar_numero(valor):
     """Convierte texto o números de AGOL ('643,71', 'SI', 'NO', None) a float correcto"""
     if pd.isna(valor) or valor is None:
-        return 0.0
+        return None
     try:
         val_str = str(valor).strip().replace(',', '.')
         return float(val_str)
     except (ValueError, TypeError):
-        return 0.0
+        return None
 
 def buscar_columna(df, patrones):
     """
@@ -40,7 +40,7 @@ def ejecutar_ingesta():
 
     print(f"[{datetime.datetime.now()}] Conectando a ArcGIS Online...")
     gis = GIS("https://www.arcgis.com", agol_user, agol_pass)
-    
+
     item = gis.content.get(item_id)
     if item is None:
         raise ValueError(f"No se encontró el ítem con ID {item_id}.")
@@ -59,14 +59,21 @@ def ejecutar_ingesta():
     if feature_layer is None:
         raise ValueError(f"No se pudo extraer una FeatureLayer válida del ítem '{item.title}'.")
 
-    # 1. Filtrar las 6 estaciones de interés
-    codigos_objetivo = ('30226', '30174', '30175', '30206', '30193','30181')
+    # 1. Filtrar las estaciones de interés
+    # (6 originales + las 25 de la planilla estaciones_cde.xlsx, sin duplicados)
+    codigos_objetivo = (
+        '30226', '30206',  # ya cargadas antes, no están en la planilla nueva
+        '30190', '30060', '30299', '30192', '30142', '30167', '30170',
+        '30174', '30175', '30193', '30429', '30441', '30183', '30173',
+        '30491', '60003', '30552', '30494', '30558', '30488', '30181',
+        '3101', '30727', '2470', '2471',
+    )
     codigos_str = ",".join([f"'{c}'" for c in codigos_objetivo])
     where_clause = f"Codigo IN ({codigos_str})"
-    
+
     print(f"Consultando estaciones filtradas: {codigos_objetivo}")
     sdf = feature_layer.query(where=where_clause).sdf
-    
+
     if sdf.empty:
         print("No se encontraron registros para las estaciones indicadas.")
         return
@@ -86,6 +93,9 @@ def ejecutar_ingesta():
     col_ciudad = buscar_columna(sdf, ['ciudad'])
     col_lat = buscar_columna(sdf, ['latitud', 'lat']) or 'Latitud'
     col_lon = buscar_columna(sdf, ['longitud', 'lon']) or 'Longitud'
+    col_tipo_estacion = buscar_columna(sdf, ['tipo de estación', 'tipodeestacion'])
+
+    print(f"Columna de tipo de estación detectada: '{col_tipo_estacion}'")
 
     df_estaciones = pd.DataFrame()
     df_estaciones['codigo'] = sdf[col_codigo].astype(str)
@@ -94,56 +104,90 @@ def ejecutar_ingesta():
     df_estaciones['ciudad'] = sdf[col_ciudad] if col_ciudad else 'Sin ciudad'
     df_estaciones['latitud'] = sdf[col_lat]
     df_estaciones['longitud'] = sdf[col_lon]
+    df_estaciones['tipo_estacion'] = sdf[col_tipo_estacion] if col_tipo_estacion else None
 
     with engine.begin() as conn:
         for _, row in df_estaciones.iterrows():
             sql = text("""
-                INSERT INTO estaciones (codigo, nombre, propietario, ciudad, latitud, longitud)
-                VALUES (:codigo, :nombre, :propietario, :ciudad, :latitud, :longitud)
+                INSERT INTO estaciones (codigo, nombre, propietario, ciudad, latitud, longitud, tipo_estacion)
+                VALUES (:codigo, :nombre, :propietario, :ciudad, :latitud, :longitud, :tipo_estacion)
                 ON CONFLICT (codigo) DO UPDATE SET
                     nombre = EXCLUDED.nombre,
                     propietario = EXCLUDED.propietario,
                     ciudad = EXCLUDED.ciudad,
                     latitud = EXCLUDED.latitud,
-                    longitud = EXCLUDED.longitud;
+                    longitud = EXCLUDED.longitud,
+                    tipo_estacion = EXCLUDED.tipo_estacion;
             """)
             conn.execute(sql, row.to_dict())
 
     # 3. Datos dinámicos (Tabla 'lecturas_estaciones')
     col_caudal = buscar_columna(sdf, ['caudal', 'caudalls'])
     col_nivel = buscar_columna(sdf, ['nivel', 'nivelm'])
+    col_temperatura = buscar_columna(sdf, ['temperatura'])
+    col_radiacion = buscar_columna(sdf, ['radiación', 'radiacion solar'])
+    col_viento = buscar_columna(sdf, ['velocidad del viento', 'viento'])
+    col_presion = buscar_columna(sdf, ['presión', 'presion'])
+    col_lluvia_20min = buscar_columna(sdf, ['- 20min'])
+    col_lluvia_1hs = buscar_columna(sdf, ['- 1hs'])
+    col_lluvia_3hs = buscar_columna(sdf, ['- 3hs'])
+    col_lluvia_6hs = buscar_columna(sdf, ['- 6hs'])
+    col_lluvia_12hs = buscar_columna(sdf, ['- 12hs'])
+    col_lluvia_24hs = buscar_columna(sdf, ['- 24hs'])
+    col_lluvia_dia = buscar_columna(sdf, ['- Día'])
+    col_lluvia_7dias = buscar_columna(sdf, ['- 7 días'])
+    col_lluvia_30dias = buscar_columna(sdf, ['- 30 días'])
+    col_lluvia_anio = buscar_columna(sdf, ['Año Hidrológico'])
 
-    print(f"Columna de caudal detectada: '{col_caudal}'")
-    print(f"Columna de nivel detectada: '{col_nivel}'")
-    if col_caudal:
-        print("Valores crudos de caudal (AGOL) por estacion:")
-        print(sdf[[col_codigo, col_caudal]].to_string(index=False))
-    if col_nivel:
-        print("Valores crudos de nivel (AGOL) por estacion:")
-        print(sdf[[col_codigo, col_nivel]].to_string(index=False))
+    print("--- COLUMNAS METEOROLÓGICAS/HIDROMÉTRICAS DETECTADAS ---")
+    for etiqueta, col in [
+        ('caudal', col_caudal), ('nivel', col_nivel), ('temperatura', col_temperatura),
+        ('radiación solar', col_radiacion), ('viento', col_viento), ('presión', col_presion),
+        ('lluvia 20min', col_lluvia_20min), ('lluvia 1hs', col_lluvia_1hs), ('lluvia 3hs', col_lluvia_3hs),
+        ('lluvia 6hs', col_lluvia_6hs), ('lluvia 12hs', col_lluvia_12hs), ('lluvia 24hs', col_lluvia_24hs),
+        ('lluvia día', col_lluvia_dia), ('lluvia 7 días', col_lluvia_7dias),
+        ('lluvia 30 días', col_lluvia_30dias), ('lluvia año hidrológico', col_lluvia_anio),
+    ]:
+        print(f"  {etiqueta}: '{col}'")
+    print("----------------------------------------------------------")
 
     df_lecturas = pd.DataFrame()
     df_lecturas['codigo_estacion'] = sdf[col_codigo].astype(str)
-    
-    if col_caudal:
-        df_lecturas['caudal_ls'] = sdf[col_caudal].apply(limpiar_numero)
-    else:
-        print("ADVERTENCIA: No se encontró la columna de caudal.")
-        df_lecturas['caudal_ls'] = 0.0
 
-    if col_nivel:
-        df_lecturas['nivel_m'] = sdf[col_nivel].apply(limpiar_numero)
-    else:
-        print("ADVERTENCIA: No se encontró la columna de nivel.")
-        df_lecturas['nivel_m'] = 0.0
+    columnas_numericas = {
+        'caudal_ls': col_caudal,
+        'nivel_m': col_nivel,
+        'temperatura_c': col_temperatura,
+        'radiacion_solar_wm2': col_radiacion,
+        'velocidad_viento_kmh': col_viento,
+        'presion_hpa': col_presion,
+        'precipitacion_20min_mm': col_lluvia_20min,
+        'precipitacion_1hs_mm': col_lluvia_1hs,
+        'precipitacion_3hs_mm': col_lluvia_3hs,
+        'precipitacion_6hs_mm': col_lluvia_6hs,
+        'precipitacion_12hs_mm': col_lluvia_12hs,
+        'precipitacion_24hs_mm': col_lluvia_24hs,
+        'precipitacion_dia_mm': col_lluvia_dia,
+        'precipitacion_7dias_mm': col_lluvia_7dias,
+        'precipitacion_30dias_mm': col_lluvia_30dias,
+        'precipitacion_anio_hidrologico_mm': col_lluvia_anio,
+    }
+
+    for nombre_destino, col_origen in columnas_numericas.items():
+        if col_origen:
+            df_lecturas[nombre_destino] = sdf[col_origen].apply(limpiar_numero)
+        else:
+            # La estación no tiene este sensor: se guarda NULL, no 0,
+            # para no confundir "sin dato" con "lectura en cero"
+            df_lecturas[nombre_destino] = None
 
     df_lecturas['fecha_registro'] = fecha_actual
 
-    print(f"Insertando {len(df_lecturas)} lecturas históricas en Supabase...")
+    print(f"Insertando {len(df_lecturas)} lecturas en Supabase...")
     df_lecturas.to_sql(
-        'lecturas_estaciones', 
-        engine, 
-        if_exists='append', 
+        'lecturas_estaciones',
+        engine,
+        if_exists='append',
         index=False,
         method='multi'
     )
