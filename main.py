@@ -6,15 +6,17 @@ from arcgis.features import FeatureLayer, FeatureLayerCollection
 import pandas as pd
 from sqlalchemy import create_engine, text
 
+NAN = float("nan")  # pandas lo inserta como NULL en la base
+
 def limpiar_numero(valor):
-    """Convierte texto o números de AGOL ('643,71', 'SI', 'NO', None) a float correcto"""
-    if pd.isna(valor) or valor is None:
-        return None
+    """Convierte texto o números de AGOL ('643,71') a float.
+    Si el dato falta o no es un número devuelve NaN (NULL en la base), NO 0."""
+    if valor is None or pd.isna(valor):
+        return NAN
     try:
-        val_str = str(valor).strip().replace(',', '.')
-        return float(val_str)
+        return float(str(valor).strip().replace(',', '.'))
     except (ValueError, TypeError):
-        return None
+        return NAN
 
 def buscar_columna(df, patrones):
     """
@@ -60,9 +62,10 @@ def ejecutar_ingesta():
         raise ValueError(f"No se pudo extraer una FeatureLayer válida del ítem '{item.title}'.")
 
     # 1. Filtrar las estaciones de interés
-    # (6 originales + las 25 de la planilla estaciones_cde.xlsx, sin duplicados)
+    # 30226 se mantiene (mide caudal, no está en la planilla CDE) + las 25 de la planilla
+    # estaciones_cde.xlsx. Se excluye 30206: no mide caudal y ya no figura en la planilla vigente.
     codigos_objetivo = (
-        '30226', '30206',  # ya cargadas antes, no están en la planilla nueva
+        '30226',
         '30190', '30060', '30299', '30192', '30142', '30167', '30170',
         '30174', '30175', '30193', '30429', '30441', '30183', '30173',
         '30491', '60003', '30552', '30494', '30558', '30488', '30181',
@@ -77,6 +80,12 @@ def ejecutar_ingesta():
     if sdf.empty:
         print("No se encontraron registros para las estaciones indicadas.")
         return
+
+    # aviso si alguna estación pedida no volvió en la consulta
+    encontrados = set(sdf['Codigo'].astype(str)) if 'Codigo' in sdf.columns else set()
+    faltantes = [c for c in codigos_objetivo if c not in encontrados]
+    if faltantes:
+        print(f"ADVERTENCIA: la capa no devolvió estas estaciones: {faltantes}")
 
     # Imprimir columnas para diagnóstico en los logs de GitHub Actions
     print("--- COLUMNAS ENCONTRADAS EN LA CAPA AGOL ---")
@@ -122,8 +131,10 @@ def ejecutar_ingesta():
             conn.execute(sql, row.to_dict())
 
     # 3. Datos dinámicos (Tabla 'lecturas_estaciones')
-    col_caudal = buscar_columna(sdf, ['caudal', 'caudalls'])
-    col_nivel = buscar_columna(sdf, ['nivel', 'nivelm'])
+    # Se usan los nombres exactos de la capa cuando existen; si no, se busca por patrón
+    col_caudal = 'Caudal_ls' if 'Caudal_ls' in sdf.columns else buscar_columna(sdf, ['caudal_ls', 'caudal'])
+    col_nivel = 'Nivel_m' if 'Nivel_m' in sdf.columns else buscar_columna(sdf, ['nivel_m', 'nivel'])
+    col_ultima = 'UltimaActualizacion' if 'UltimaActualizacion' in sdf.columns else buscar_columna(sdf, ['ultimaactualizacion'])
     col_temperatura = buscar_columna(sdf, ['temperatura'])
     col_radiacion = buscar_columna(sdf, ['radiación', 'radiacion solar'])
     col_viento = buscar_columna(sdf, ['velocidad del viento', 'viento'])
@@ -139,24 +150,35 @@ def ejecutar_ingesta():
     col_lluvia_30dias = buscar_columna(sdf, ['- 30 días'])
     col_lluvia_anio = buscar_columna(sdf, ['Año Hidrológico'])
 
-    print("--- COLUMNAS METEOROLÓGICAS/HIDROMÉTRICAS DETECTADAS ---")
+    print(f"Columna de caudal: '{col_caudal}' | nivel: '{col_nivel}' | última actualización: '{col_ultima}'")
+    print("--- COLUMNAS METEOROLÓGICAS DETECTADAS ---")
     for etiqueta, col in [
-        ('caudal', col_caudal), ('nivel', col_nivel), ('temperatura', col_temperatura),
-        ('radiación solar', col_radiacion), ('viento', col_viento), ('presión', col_presion),
+        ('temperatura', col_temperatura), ('radiación solar', col_radiacion),
+        ('viento', col_viento), ('presión', col_presion),
         ('lluvia 20min', col_lluvia_20min), ('lluvia 1hs', col_lluvia_1hs), ('lluvia 3hs', col_lluvia_3hs),
         ('lluvia 6hs', col_lluvia_6hs), ('lluvia 12hs', col_lluvia_12hs), ('lluvia 24hs', col_lluvia_24hs),
         ('lluvia día', col_lluvia_dia), ('lluvia 7 días', col_lluvia_7dias),
         ('lluvia 30 días', col_lluvia_30dias), ('lluvia año hidrológico', col_lluvia_anio),
     ]:
         print(f"  {etiqueta}: '{col}'")
-    print("----------------------------------------------------------")
+    print("--------------------------------------------")
 
     df_lecturas = pd.DataFrame()
     df_lecturas['codigo_estacion'] = sdf[col_codigo].astype(str)
 
-    columnas_numericas = {
-        'caudal_ls': col_caudal,
-        'nivel_m': col_nivel,
+    if col_caudal:
+        df_lecturas['caudal_ls'] = sdf[col_caudal].apply(limpiar_numero)
+    else:
+        print("ADVERTENCIA: No se encontró la columna de caudal.")
+        df_lecturas['caudal_ls'] = NAN
+
+    if col_nivel:
+        df_lecturas['nivel_m'] = sdf[col_nivel].apply(limpiar_numero)
+    else:
+        print("ADVERTENCIA: No se encontró la columna de nivel.")
+        df_lecturas['nivel_m'] = NAN
+
+    columnas_meteo = {
         'temperatura_c': col_temperatura,
         'radiacion_solar_wm2': col_radiacion,
         'velocidad_viento_kmh': col_viento,
@@ -172,16 +194,29 @@ def ejecutar_ingesta():
         'precipitacion_30dias_mm': col_lluvia_30dias,
         'precipitacion_anio_hidrologico_mm': col_lluvia_anio,
     }
+    for nombre_destino, col_origen in columnas_meteo.items():
+        df_lecturas[nombre_destino] = sdf[col_origen].apply(limpiar_numero) if col_origen else NAN
 
-    for nombre_destino, col_origen in columnas_numericas.items():
-        if col_origen:
-            df_lecturas[nombre_destino] = sdf[col_origen].apply(limpiar_numero)
+    # hora de la última medición según la capa (AGOL guarda las fechas en UTC)
+    if col_ultima:
+        serie_ultima = sdf[col_ultima]
+        if pd.api.types.is_numeric_dtype(serie_ultima):
+            # epoch en milisegundos (formato crudo de AGOL)
+            df_lecturas['ultima_actualizacion'] = pd.to_datetime(serie_ultima, unit='ms', utc=True, errors='coerce')
         else:
-            # La estación no tiene este sensor: se guarda NULL, no 0,
-            # para no confundir "sin dato" con "lectura en cero"
-            df_lecturas[nombre_destino] = None
+            df_lecturas['ultima_actualizacion'] = pd.to_datetime(serie_ultima, utc=True, errors='coerce')
+    else:
+        print("ADVERTENCIA: No se encontró UltimaActualizacion.")
+        df_lecturas['ultima_actualizacion'] = pd.NaT
 
     df_lecturas['fecha_registro'] = fecha_actual
+
+    # diagnóstico en el log: valor, hora de medición y antigüedad del dato
+    diag = df_lecturas[['codigo_estacion', 'caudal_ls', 'nivel_m', 'ultima_actualizacion']].copy()
+    diag['min_desde_medicion'] = ((pd.Timestamp.now(tz='UTC') - diag['ultima_actualizacion'])
+                                  .dt.total_seconds() / 60).round(0)
+    print("Lecturas a insertar:")
+    print(diag.to_string(index=False))
 
     print(f"Insertando {len(df_lecturas)} lecturas en Supabase...")
     df_lecturas.to_sql(
